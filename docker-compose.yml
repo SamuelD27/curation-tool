@@ -1,0 +1,32 @@
+version: '3.8'
+
+services:
+  nemo-pipeline:
+    build: .
+    image: nemo-pipeline:latest
+    container_name: nemo-curation
+    volumes:
+      - ./input:/app/input
+      - ./output:/app/output
+      - ./models:/app/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - HF_HOME=/app/models/huggingface
+    command: python run_pipeline.py
+
+  # Lightweight test without full captioning model
+  nemo-test:
+    build: .
+    image: nemo-pipeline:latest
+    container_name: nemo-test
+    volumes:
+      - ./input:/app/input
+      - ./output:/app/output
+    command: python -c "from pipeline_config import get_config; print('Config OK'); from stage1_dedup import DuplicateRemover; print('Stage1 OK'); from stage2_scoring import QualityScorer; print('Stage2 OK'); from stage3_enhance import EnhancementPipeline; print('Stage3 OK'); print('All imports successful!')"

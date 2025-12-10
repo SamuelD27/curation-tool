@@ -1,0 +1,137 @@
+# =============================================================================
+# NeMo LoRA Image Curation Pipeline - Optimized Multi-Stage Build
+# =============================================================================
+# Optimized for NVIDIA A100/L40S GPUs (Ampere/Ada architecture)
+# Uses CUDA 12.4 runtime (smaller than devel) for final image
+#
+# Build: ./build_and_push_runpod.sh
+# Run:   docker run --gpus all -v $(pwd)/input:/workspace/input -v $(pwd)/output:/workspace/output samsam27/nemo-pipeline
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1: Builder - Install all dependencies with build tools
+# -----------------------------------------------------------------------------
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PIP_NO_CACHE_DIR=1
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Install Python and build essentials
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-dev \
+    python3.11-venv \
+    python3-pip \
+    git \
+    curl \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python3
+
+# Upgrade pip
+RUN pip install --upgrade pip wheel setuptools
+
+# Install PyTorch first (large, benefits from caching)
+RUN pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+
+# Create virtual environment for clean dependency isolation
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Activate venv and install base tools
+RUN pip install --upgrade pip wheel setuptools ninja psutil packaging
+
+# Copy and install requirements (cached unless requirements change)
+WORKDIR /build
+COPY requirements_runpod.txt .
+RUN pip install -r requirements_runpod.txt
+
+# Install additional dependencies
+RUN pip install \
+    bitsandbytes>=0.42.0 \
+    triton \
+    sentencepiece \
+    protobuf
+
+# Install GFPGAN from GitHub
+RUN pip install git+https://github.com/TencentARC/GFPGAN.git || true
+
+# Try xformers (pre-built wheel)
+RUN pip install xformers --index-url https://download.pytorch.org/whl/cu124 || true
+
+# -----------------------------------------------------------------------------
+# Stage 2: Runtime - Minimal image with only runtime dependencies
+# -----------------------------------------------------------------------------
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# HuggingFace cache location
+ENV HF_HOME=/workspace/models/huggingface
+ENV TORCH_HOME=/workspace/models/torch
+ENV XDG_CACHE_HOME=/workspace/models/cache
+
+# Add /app to PYTHONPATH
+ENV PYTHONPATH=/app:$PYTHONPATH
+
+# GPU optimizations
+ENV CUDA_LAUNCH_BLOCKING=0
+ENV TORCH_CUDA_ARCH_LIST="8.0;8.9"
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+# Install only runtime dependencies (no build tools)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-venv \
+    python3-pip \
+    git \
+    git-lfs \
+    curl \
+    wget \
+    libgl1-mesa-glx \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    libgomp1 \
+    ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python3
+
+# Copy Python packages from builder
+COPY --from=builder /usr/local/lib/python3.11/dist-packages /usr/local/lib/python3.11/dist-packages
+COPY --from=builder /opt/venv /opt/venv
+
+# Set PATH to use venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Copy pipeline code
+WORKDIR /app
+COPY requirements_runpod.txt .
+COPY pipeline_config.py .
+COPY stage1_dedup.py .
+COPY stage2_scoring.py .
+COPY stage3_enhance.py .
+COPY stage5_caption.py .
+COPY run_pipeline.py .
+
+# Copy startup script
+COPY startup.sh /startup.sh
+RUN chmod +x /startup.sh
+
+# Set runtime working directory
+WORKDIR /workspace
+
+# Healthcheck
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD python -c "import torch; assert torch.cuda.is_available()" || exit 1
+
+# Default entrypoint
+ENTRYPOINT ["/startup.sh"]
+CMD ["python", "/app/run_pipeline.py", "--input", "/workspace/input", "--output", "/workspace/output"]

@@ -1,0 +1,75 @@
+"""
+Bazel BUILD file for NeMo Pipeline Docker image.
+This allows building Docker images on RunPod without Docker-in-Docker.
+
+Usage (on RunPod):
+  bazel run //:push_nemo_pipeline
+"""
+
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push", "oci_tarball")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+
+# Package the Python pipeline code
+pkg_tar(
+    name = "pipeline_code",
+    srcs = [
+        "pipeline_config.py",
+        "run_pipeline.py",
+        "stage1_dedup.py",
+        "stage2_scoring.py",
+        "stage3_enhance.py",
+        "stage5_caption.py",
+    ],
+    package_dir = "/app",
+)
+
+# Package the startup script
+pkg_tar(
+    name = "startup_script",
+    srcs = ["startup.sh"],
+    package_dir = "/",
+    mode = "0755",
+)
+
+# Package requirements file
+pkg_tar(
+    name = "requirements",
+    srcs = ["requirements_runpod.txt"],
+    package_dir = "/tmp",
+)
+
+# Build the OCI image
+oci_image(
+    name = "nemo_pipeline_image",
+    base = "@nvidia_cuda_runtime//image",
+    tars = [
+        ":pipeline_code",
+        ":startup_script",
+        ":requirements",
+    ],
+    entrypoint = ["/startup.sh"],
+    cmd = ["python", "/app/run_pipeline.py", "--input", "/workspace/input", "--output", "/workspace/output"],
+    env = {
+        "PYTHONUNBUFFERED": "1",
+        "HF_HOME": "/workspace/models/huggingface",
+        "TORCH_HOME": "/workspace/models/torch",
+        "PYTHONPATH": "/app",
+        "TORCH_CUDA_ARCH_LIST": "8.0;8.9",
+    },
+    workdir = "/workspace",
+)
+
+# Create a local tarball for testing
+oci_tarball(
+    name = "nemo_pipeline_tarball",
+    image = ":nemo_pipeline_image",
+    repo_tags = ["samsam27/nemo-pipeline:latest"],
+)
+
+# Push to Docker Hub
+oci_push(
+    name = "push_nemo_pipeline",
+    image = ":nemo_pipeline_image",
+    repository = "docker.io/samsam27/nemo-pipeline",
+    remote_tags = ["latest"],
+)

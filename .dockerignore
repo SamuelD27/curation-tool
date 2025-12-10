@@ -1,0 +1,57 @@
+# Git
+.git
+.gitignore
+
+# Environment
+.env
+.env.*
+
+# Node
+node_modules
+
+# Build artifacts
+dist
+build
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+.venv
+venv
+.pytest_cache
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+
+# Testing
+tests
+test
+
+# Documentation
+docs
+*.md
+!requirements*.txt
+
+# Temporary
+tmp
+temp
+*.tmp
+
+# Input/Output directories (mount at runtime)
+input
+output
+
+# Models (download at runtime)
+models
