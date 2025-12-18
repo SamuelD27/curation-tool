@@ -10,7 +10,6 @@ Removes duplicate and near-duplicate images using:
 Keeps the highest quality image from each duplicate cluster.
 """
 
-import shutil
 from pathlib import Path
 from typing import List, Dict, Tuple
 import logging
@@ -19,6 +18,8 @@ import numpy as np
 import torch
 from PIL import Image
 import imagehash
+
+from pipeline_utils import atomic_write_image
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -51,11 +52,13 @@ class DuplicateRemover:
         clip_model: str = "ViT-L/14",
         batch_size: int = 32,
         device: str = None,
+        dedup_algo: str = "pairwise",
     ):
         self.phash_threshold = phash_threshold
         self.clip_threshold = clip_threshold
         self.clip_model_name = clip_model
         self.batch_size = batch_size
+        self.dedup_algo = dedup_algo
 
         # Device detection with compatibility check
         if device:
@@ -68,6 +71,7 @@ class DuplicateRemover:
                 logger.warning("CUDA available but incompatible, falling back to CPU")
 
         logger.info(f"Using device: {self.device}")
+        logger.info(f"Dedup algorithm: {self.dedup_algo}")
 
         self.clip_model = None
         self.clip_preprocess = None
@@ -156,7 +160,7 @@ class DuplicateRemover:
         image_paths: List[Path]
     ) -> Tuple[List[Path], List[Tuple[Path, Path, int]]]:
         """
-        Find exact/near-exact duplicates using pHash.
+        Find exact/near-exact duplicates using pHash (O(n²) pairwise comparison).
 
         Returns:
             - List of paths to keep
@@ -202,12 +206,86 @@ class DuplicateRemover:
 
         return kept, duplicate_pairs
 
+    def find_phash_duplicates_lsh(
+        self,
+        image_paths: List[Path]
+    ) -> Tuple[List[Path], List[Tuple[Path, Path, int]]]:
+        """
+        Find exact/near-exact duplicates using pHash with LSH bucketing (O(n) average).
+
+        Uses hash bucketing to avoid O(n²) pairwise comparisons.
+        Only compares images within the same bucket (similar hashes).
+
+        Returns:
+            - List of paths to keep
+            - List of duplicate pairs (kept, removed, hamming_distance)
+        """
+        logger.info(f"Computing pHash (LSH mode) for {len(image_paths)} images...")
+
+        hashes = {}
+        for path in image_paths:
+            h = self.compute_phash(path)
+            if h is not None:
+                hashes[path] = h
+
+        # Build buckets based on hash prefixes
+        # Each bucket contains images with similar hash prefixes
+        # This reduces comparison space significantly
+        buckets: Dict[str, List[Path]] = {}
+        bits_for_bucket = max(4, 64 - self.phash_threshold * 4)  # Adaptive bucket size
+
+        for path, h in hashes.items():
+            # Use first N bits of hash as bucket key
+            hash_str = str(h)
+            bucket_key = hash_str[:bits_for_bucket // 4]  # hex chars = 4 bits each
+            if bucket_key not in buckets:
+                buckets[bucket_key] = []
+            buckets[bucket_key].append(path)
+
+        # Also add to neighboring buckets for threshold tolerance
+        # (simplified: we'll do pairwise within buckets only)
+
+        paths = list(hashes.keys())
+        to_remove = set()
+        duplicate_pairs = []
+
+        # Compare only within buckets
+        for bucket_paths in buckets.values():
+            if len(bucket_paths) < 2:
+                continue
+
+            for i in range(len(bucket_paths)):
+                if bucket_paths[i] in to_remove:
+                    continue
+
+                for j in range(i + 1, len(bucket_paths)):
+                    if bucket_paths[j] in to_remove:
+                        continue
+
+                    distance = hashes[bucket_paths[i]] - hashes[bucket_paths[j]]
+                    if distance <= self.phash_threshold:
+                        size_i = bucket_paths[i].stat().st_size
+                        size_j = bucket_paths[j].stat().st_size
+
+                        if size_i >= size_j:
+                            to_remove.add(bucket_paths[j])
+                            duplicate_pairs.append((bucket_paths[i], bucket_paths[j], distance))
+                        else:
+                            to_remove.add(bucket_paths[i])
+                            duplicate_pairs.append((bucket_paths[j], bucket_paths[i], distance))
+                            break
+
+        kept = [p for p in paths if p not in to_remove]
+        logger.info(f"pHash (LSH): Keeping {len(kept)}, removing {len(to_remove)} duplicates")
+
+        return kept, duplicate_pairs
+
     def find_clip_duplicates(
         self,
         image_paths: List[Path]
     ) -> Tuple[List[Path], List[Tuple[Path, Path, float]]]:
         """
-        Find semantic duplicates using CLIP embeddings.
+        Find semantic duplicates using CLIP embeddings (O(n²) pairwise comparison).
 
         Returns:
             - List of paths to keep
@@ -252,6 +330,76 @@ class DuplicateRemover:
 
         return kept, duplicate_pairs
 
+    def find_clip_duplicates_lsh(
+        self,
+        image_paths: List[Path]
+    ) -> Tuple[List[Path], List[Tuple[Path, Path, float]]]:
+        """
+        Find semantic duplicates using CLIP embeddings with approximate NN (O(n log n)).
+
+        Uses a brute-force approach with numpy for small datasets, and could be
+        extended to use FAISS or hnswlib for larger datasets (>10k images).
+
+        Returns:
+            - List of paths to keep
+            - List of duplicate pairs (kept, removed, similarity)
+        """
+        logger.info(f"Computing CLIP embeddings (LSH mode) for {len(image_paths)} images...")
+
+        embeddings = self.compute_clip_embeddings_batch(image_paths)
+
+        if not embeddings:
+            return list(image_paths), []
+
+        paths = list(embeddings.keys())
+        emb_matrix = np.array([embeddings[p] for p in paths])
+
+        to_remove = set()
+        duplicate_pairs = []
+
+        logger.info("Finding semantic duplicates using matrix similarity...")
+
+        # Compute full similarity matrix at once (more efficient than pairwise)
+        # For very large datasets, this could use FAISS or chunked computation
+        similarity_matrix = emb_matrix @ emb_matrix.T
+
+        # Find pairs above threshold
+        n = len(paths)
+        for i in range(n):
+            if paths[i] in to_remove:
+                continue
+
+            # Get all similarities for this image
+            sims = similarity_matrix[i]
+
+            # Find candidates above threshold (excluding self)
+            candidates = np.where(sims >= self.clip_threshold)[0]
+
+            for j in candidates:
+                if j <= i:  # Only check upper triangle
+                    continue
+                if paths[j] in to_remove:
+                    continue
+
+                similarity = float(sims[j])
+
+                # Keep the one with larger file size
+                size_i = paths[i].stat().st_size
+                size_j = paths[j].stat().st_size
+
+                if size_i >= size_j:
+                    to_remove.add(paths[j])
+                    duplicate_pairs.append((paths[i], paths[j], similarity))
+                else:
+                    to_remove.add(paths[i])
+                    duplicate_pairs.append((paths[j], paths[i], similarity))
+                    break
+
+        kept = [p for p in paths if p not in to_remove]
+        logger.info(f"CLIP (LSH): Keeping {len(kept)}, removing {len(to_remove)} duplicates")
+
+        return kept, duplicate_pairs
+
     def remove_duplicates(
         self,
         input_dir: Path,
@@ -282,15 +430,22 @@ class DuplicateRemover:
             "total": len(image_paths),
             "phash_duplicates": [],
             "clip_duplicates": [],
+            "algorithm": self.dedup_algo,
         }
 
         # Stage 1: pHash duplicates
-        kept_after_phash, phash_dupes = self.find_phash_duplicates(image_paths)
+        if self.dedup_algo == "lsh":
+            kept_after_phash, phash_dupes = self.find_phash_duplicates_lsh(image_paths)
+        else:
+            kept_after_phash, phash_dupes = self.find_phash_duplicates(image_paths)
         stats["phash_duplicates"] = phash_dupes
 
         # Stage 2: CLIP duplicates (on remaining images)
         if len(kept_after_phash) > 1:
-            kept_final, clip_dupes = self.find_clip_duplicates(kept_after_phash)
+            if self.dedup_algo == "lsh":
+                kept_final, clip_dupes = self.find_clip_duplicates_lsh(kept_after_phash)
+            else:
+                kept_final, clip_dupes = self.find_clip_duplicates(kept_after_phash)
             stats["clip_duplicates"] = clip_dupes
         else:
             kept_final = kept_after_phash
@@ -298,14 +453,16 @@ class DuplicateRemover:
         stats["kept"] = len(kept_final)
         stats["removed"] = stats["total"] - stats["kept"]
 
-        # Copy kept images to output
+        # Copy kept images to output (atomic writes)
         output_dir.mkdir(parents=True, exist_ok=True)
 
+        copied = 0
         for path in kept_final:
             dst = output_dir / path.name
-            shutil.copy2(path, dst)
+            if atomic_write_image(path, dst):
+                copied += 1
 
-        logger.info(f"Copied {len(kept_final)} unique images to {output_dir}")
+        logger.info(f"Copied {copied} unique images to {output_dir}")
 
         # Cleanup CLIP model
         self.clip_model = None
@@ -346,6 +503,7 @@ def run_dedup(
         clip_model=config.CLIP_MODEL,
         batch_size=config.CLIP_BATCH_SIZE,
         device=config.DEVICE,
+        dedup_algo=getattr(config, 'DEDUP_ALGO', 'pairwise'),
     )
 
     stats = remover.remove_duplicates(

@@ -14,7 +14,6 @@ All variants are saved to output directory.
 """
 
 import gc
-import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import logging
@@ -23,6 +22,8 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
+
+from pipeline_utils import atomic_cv2_imwrite
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -271,6 +272,100 @@ def crop_with_padding(image: np.ndarray, bbox: Tuple, padding: float) -> np.ndar
     return image[y1:y2, x1:x2]
 
 
+def get_bbox_area(bbox: Tuple) -> int:
+    """Calculate area of a bounding box."""
+    x1, y1, x2, y2 = bbox
+    return (x2 - x1) * (y2 - y1)
+
+
+def filter_detections_by_policy(
+    detections: List[Dict],
+    policy: str,
+) -> List[Dict]:
+    """
+    Filter detections based on multi-person policy.
+
+    Args:
+        detections: List of detection dicts with 'bbox' key
+        policy: "biggest", "skip_image", or "all"
+
+    Returns:
+        Filtered list of detections
+    """
+    if not detections:
+        return []
+
+    if policy == "skip_image" and len(detections) > 1:
+        logger.info(f"Multi-person detected ({len(detections)}), skipping image per policy")
+        return []
+
+    if policy == "biggest" and len(detections) > 1:
+        # Sort by area descending, keep only largest
+        sorted_dets = sorted(detections, key=lambda d: get_bbox_area(d['bbox']), reverse=True)
+        logger.info(f"Multi-person detected ({len(detections)}), keeping largest per policy")
+        return [sorted_dets[0]]
+
+    # policy == "all" or single detection
+    return detections
+
+
+def adjust_crop_to_aspect_ratio(
+    image: np.ndarray,
+    bbox: Tuple,
+    allowed_ratios: Optional[List[float]],
+) -> Tuple[int, int, int, int]:
+    """
+    Adjust bounding box to match nearest allowed aspect ratio.
+
+    Args:
+        image: Source image
+        bbox: Original bounding box (x1, y1, x2, y2)
+        allowed_ratios: List of allowed width/height ratios, or None for any
+
+    Returns:
+        Adjusted bounding box (x1, y1, x2, y2)
+    """
+    if allowed_ratios is None:
+        return bbox
+
+    h, w = image.shape[:2]
+    x1, y1, x2, y2 = bbox
+    box_w, box_h = x2 - x1, y2 - y1
+
+    if box_h == 0:
+        return bbox
+
+    current_ratio = box_w / box_h
+
+    # Find nearest allowed ratio
+    nearest_ratio = min(allowed_ratios, key=lambda r: abs(r - current_ratio))
+
+    # Adjust dimensions to match ratio
+    if nearest_ratio > current_ratio:
+        # Need wider box
+        new_w = int(box_h * nearest_ratio)
+        extra_w = new_w - box_w
+        x1 = max(0, x1 - extra_w // 2)
+        x2 = min(w, x1 + new_w)
+    else:
+        # Need taller box
+        new_h = int(box_w / nearest_ratio)
+        extra_h = new_h - box_h
+        y1 = max(0, y1 - extra_h // 2)
+        y2 = min(h, y1 + new_h)
+
+    return (x1, y1, x2, y2)
+
+
+def validate_min_size(
+    image: np.ndarray,
+    min_size: Tuple[int, int],
+) -> bool:
+    """Check if image meets minimum size requirements."""
+    h, w = image.shape[:2]
+    return w >= min_size[0] and h >= min_size[1]
+
+
 def compute_upper_body_bbox(face_bbox: Tuple, image_shape: Tuple, ratio: float = 2.5) -> Tuple:
     """
     Compute upper body bounding box from face bbox.
@@ -374,13 +469,12 @@ class EnhancementPipeline:
 
         # === ORIGINAL IMAGE ===
         if self.config.KEEP_ORIGINAL:
+            out_path = output_dir / f"{stem}_original.png"
             if needs_upscale:
                 upscaled = self._get_upscaler().upscale(img)
-                out_path = output_dir / f"{stem}_original.png"
-                cv2.imwrite(str(out_path), upscaled)
+                atomic_cv2_imwrite(upscaled, out_path)
             else:
-                out_path = output_dir / f"{stem}_original.png"
-                cv2.imwrite(str(out_path), img)
+                atomic_cv2_imwrite(img, out_path)
             result["outputs"].append(str(out_path))
 
         # === FACE DETECTION & CROPS ===
@@ -388,8 +482,18 @@ class EnhancementPipeline:
             faces = self._get_face_detector().detect(img)
             result["faces_detected"] = len(faces)
 
+            # Apply multi-person policy
+            policy = getattr(self.config, 'MULTI_PERSON_POLICY', 'all')
+            faces = filter_detections_by_policy(faces, policy)
+
+            # Get cropping contract settings
+            aspect_ratios = getattr(self.config, 'CROP_ASPECT_RATIOS', None)
+            min_size = getattr(self.config, 'CROP_MIN_SIZE', (512, 512))
+
             for i, face in enumerate(faces):
-                face_crop = crop_with_padding(img, face['bbox'], self.config.FACE_PADDING)
+                # Adjust bbox for aspect ratio if configured
+                adjusted_bbox = adjust_crop_to_aspect_ratio(img, face['bbox'], aspect_ratios)
+                face_crop = crop_with_padding(img, adjusted_bbox, self.config.FACE_PADDING)
 
                 if min(face_crop.shape[:2]) < self.config.MIN_FACE_SIZE:
                     continue
@@ -402,8 +506,13 @@ class EnhancementPipeline:
                 if self.config.ENABLE_FACE_RESTORATION:
                     face_crop = self._get_face_restorer().restore(face_crop)
 
+                # Validate minimum size after processing
+                if not validate_min_size(face_crop, min_size):
+                    logger.warning(f"Face crop {stem}_face_{i} below min size {min_size}, skipping")
+                    continue
+
                 out_path = output_dir / f"{stem}_face_{i}.png"
-                cv2.imwrite(str(out_path), face_crop)
+                atomic_cv2_imwrite(face_crop, out_path)
                 result["outputs"].append(str(out_path))
 
                 # === UPPER BODY CROP ===
@@ -411,23 +520,37 @@ class EnhancementPipeline:
                     upper_bbox = compute_upper_body_bbox(
                         face['bbox'], img.shape, self.config.UPPER_BODY_RATIO
                     )
+                    # Adjust for aspect ratio
+                    upper_bbox = adjust_crop_to_aspect_ratio(img, upper_bbox, aspect_ratios)
                     upper_crop = img[upper_bbox[1]:upper_bbox[3], upper_bbox[0]:upper_bbox[2]]
 
                     if min(upper_crop.shape[:2]) >= self.config.MIN_BODY_SIZE:
                         if self.config.ENABLE_UPSCALE:
                             upper_crop = self._get_upscaler().upscale(upper_crop)
 
-                        out_path = output_dir / f"{stem}_upper_{i}.png"
-                        cv2.imwrite(str(out_path), upper_crop)
-                        result["outputs"].append(str(out_path))
+                        # Validate minimum size
+                        if validate_min_size(upper_crop, min_size):
+                            out_path = output_dir / f"{stem}_upper_{i}.png"
+                            atomic_cv2_imwrite(upper_crop, out_path)
+                            result["outputs"].append(str(out_path))
 
         # === BODY DETECTION & CROPS ===
         if self.config.ENABLE_BODY_CROP:
             bodies = self._get_body_detector().detect(img)
             result["bodies_detected"] = len(bodies)
 
+            # Apply multi-person policy
+            policy = getattr(self.config, 'MULTI_PERSON_POLICY', 'all')
+            bodies = filter_detections_by_policy(bodies, policy)
+
+            # Get cropping contract settings
+            aspect_ratios = getattr(self.config, 'CROP_ASPECT_RATIOS', None)
+            min_size = getattr(self.config, 'CROP_MIN_SIZE', (512, 512))
+
             for i, body in enumerate(bodies):
-                body_crop = crop_with_padding(img, body['bbox'], self.config.BODY_PADDING)
+                # Adjust bbox for aspect ratio if configured
+                adjusted_bbox = adjust_crop_to_aspect_ratio(img, body['bbox'], aspect_ratios)
+                body_crop = crop_with_padding(img, adjusted_bbox, self.config.BODY_PADDING)
 
                 if min(body_crop.shape[:2]) < self.config.MIN_BODY_SIZE:
                     continue
@@ -435,8 +558,13 @@ class EnhancementPipeline:
                 if self.config.ENABLE_UPSCALE:
                     body_crop = self._get_upscaler().upscale(body_crop)
 
+                # Validate minimum size after processing
+                if not validate_min_size(body_crop, min_size):
+                    logger.warning(f"Body crop {stem}_body_{i} below min size {min_size}, skipping")
+                    continue
+
                 out_path = output_dir / f"{stem}_body_{i}.png"
-                cv2.imwrite(str(out_path), body_crop)
+                atomic_cv2_imwrite(body_crop, out_path)
                 result["outputs"].append(str(out_path))
 
         return result

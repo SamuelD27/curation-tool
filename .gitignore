@@ -1,3 +1,11 @@
+# Secrets and environment files - NEVER commit
+.env
+.env.*
+!.env.example
+*.secrets
+credentials.json
+secrets.json
+
 # Python
 __pycache__/
 *.py[cod]
@@ -27,7 +35,14 @@ Thumbs.db
 # Project specific - generated files
 output/
 models/
+input/
+runs/
 *.log
+logs/
+
+# Pipeline artifacts
+*.manifest.json
+pipeline_run_*.json
 
 # Weights and large files
 *.pt

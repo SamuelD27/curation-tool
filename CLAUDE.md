@@ -32,6 +32,26 @@ NeMo/
 └── requirements_runpod.txt   # RunPod dependencies
 ```
 
+## Required Environment Variables
+
+Copy `.env.example` to `.env` and fill in your credentials:
+
+```bash
+cp .env.example .env
+```
+
+| Variable | Purpose | Required For |
+|----------|---------|--------------|
+| `DOCKERHUB_USER` | Docker Hub username | Docker builds |
+| `DOCKERHUB_TOKEN` | Docker Hub access token | Docker builds |
+| `HF_TOKEN` | Hugging Face token | Model downloads |
+| `R2_ACCESS_KEY` | Cloudflare R2 access key | Output sync |
+| `R2_SECRET_KEY` | Cloudflare R2 secret key | Output sync |
+| `R2_ENDPOINT` | Cloudflare R2 endpoint URL | Output sync |
+| `R2_BUCKET` | R2 bucket name | Output sync |
+
+**Note:** Never commit `.env` or any file containing real credentials.
+
 ## Quick Start (RunPod)
 
 ### 1. Upload to RunPod

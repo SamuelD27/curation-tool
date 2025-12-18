@@ -17,6 +17,7 @@ Usage:
     python run_pipeline.py
     python run_pipeline.py --input ./my_images --output ./my_output
     python run_pipeline.py --trigger CUSTOMTOK --skip-dedup
+    python run_pipeline.py --resume  # Resume from previous run
 """
 
 import argparse
@@ -27,6 +28,17 @@ from datetime import timedelta
 from pathlib import Path
 import logging
 
+from pipeline_utils import (
+    generate_run_id,
+    load_run_state,
+    save_run_state,
+    set_random_seeds,
+    StageManifest,
+    atomic_write_image,
+    generate_dataset_toml,
+    split_train_val,
+)
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -35,9 +47,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def run_pipeline(config) -> dict:
+def run_pipeline(config, resume: bool = False) -> dict:
     """
     Run the complete image curation pipeline.
+
+    Args:
+        config: PipelineConfig object
+        resume: If True, resume from previous incomplete run
 
     Returns:
         Dictionary with statistics from all stages
@@ -49,21 +65,56 @@ def run_pipeline(config) -> dict:
 
     start_time = time.time()
 
+    # Create directories first (needed for run state)
+    config.create_directories()
+
+    # Initialize or load run state
+    run_state = None
+    if resume:
+        run_state = load_run_state(config.OUTPUT_DIR)
+        if run_state:
+            config.RUN_ID = run_state.get('run_id')
+            logger.info(f"Resuming run: {config.RUN_ID}")
+        else:
+            logger.warning("No previous run state found, starting fresh")
+
+    if not config.RUN_ID:
+        config.RUN_ID = generate_run_id()
+
+    # Set random seeds for reproducibility
+    set_random_seeds(config.RANDOM_SEED)
+
     logger.info("=" * 70)
     logger.info("NEMO LORA IMAGE CURATION PIPELINE")
     logger.info("=" * 70)
     logger.info("")
     logger.info("Configuration:")
+    logger.info(f"  Run ID:        {config.RUN_ID}")
     logger.info(f"  Input:         {config.INPUT_DIR}")
     logger.info(f"  Output:        {config.OUTPUT_DIR}")
     logger.info(f"  Trigger Word:  {config.TRIGGER_WORD}")
     logger.info(f"  Caption Model: {config.CAPTION_MODEL}")
+    logger.info(f"  Random Seed:   {config.RANDOM_SEED}")
+    logger.info(f"  Resume Mode:   {resume}")
     logger.info("")
 
-    # Create directories
-    config.create_directories()
+    # Initialize run state
+    if not run_state:
+        run_state = {
+            'run_id': config.RUN_ID,
+            'started_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'config': {
+                'input_dir': str(config.INPUT_DIR),
+                'output_dir': str(config.OUTPUT_DIR),
+                'trigger_word': config.TRIGGER_WORD,
+                'random_seed': config.RANDOM_SEED,
+            },
+            'stages_completed': [],
+        }
+    save_run_state(config.OUTPUT_DIR, run_state)
 
     results = {
+        'run_id': config.RUN_ID,
         'stage1_dedup': {},
         'stage2_scoring': {},
         'stage3_enhance': {},
@@ -72,112 +123,195 @@ def run_pipeline(config) -> dict:
         'success': True,
     }
 
+    completed_stages = set(run_state.get('stages_completed', []))
+
     # =========================================================================
     # STAGE 1: Duplicate Removal
     # =========================================================================
-    logger.info("")
-    logger.info("=" * 70)
-    logger.info("STAGE 1: Duplicate Removal")
-    logger.info("=" * 70)
+    if 'stage1' in completed_stages:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 1: Duplicate Removal (SKIPPED - already complete)")
+        logger.info("=" * 70)
+    else:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 1: Duplicate Removal")
+        logger.info("=" * 70)
 
-    try:
-        results['stage1_dedup'] = run_dedup(
-            input_dir=config.INPUT_DIR,
-            output_dir=config.stage1_dedup_dir,
-            config=config,
-        )
-    except Exception as e:
-        logger.error(f"Stage 1 failed: {e}")
-        results['success'] = False
-        return results
+        try:
+            results['stage1_dedup'] = run_dedup(
+                input_dir=config.INPUT_DIR,
+                output_dir=config.stage1_dedup_dir,
+                config=config,
+            )
+            run_state['stages_completed'].append('stage1')
+            save_run_state(config.OUTPUT_DIR, run_state)
+        except Exception as e:
+            logger.error(f"Stage 1 failed: {e}")
+            results['success'] = False
+            return results
 
     # =========================================================================
     # STAGE 2: Initial Quality Scoring
     # =========================================================================
-    logger.info("")
-    logger.info("=" * 70)
-    logger.info("STAGE 2: Initial Quality Scoring")
-    logger.info("=" * 70)
+    if 'stage2' in completed_stages:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 2: Initial Quality Scoring (SKIPPED - already complete)")
+        logger.info("=" * 70)
+    else:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 2: Initial Quality Scoring")
+        logger.info("=" * 70)
 
-    try:
-        results['stage2_scoring'] = run_scoring(
-            input_dir=config.stage1_dedup_dir,
-            output_dir=config.stage2_scored_dir,
-            config=config,
-            stage_name="Stage 2",
-            filter_images=True,
-        )
-    except Exception as e:
-        logger.error(f"Stage 2 failed: {e}")
-        results['success'] = False
-        return results
+        try:
+            results['stage2_scoring'] = run_scoring(
+                input_dir=config.stage1_dedup_dir,
+                output_dir=config.stage2_scored_dir,
+                config=config,
+                stage_name="Stage 2",
+                filter_images=True,
+            )
+            run_state['stages_completed'].append('stage2')
+            save_run_state(config.OUTPUT_DIR, run_state)
+        except Exception as e:
+            logger.error(f"Stage 2 failed: {e}")
+            results['success'] = False
+            return results
 
     # =========================================================================
     # STAGE 3: Cropping & Enhancement
     # =========================================================================
-    logger.info("")
-    logger.info("=" * 70)
-    logger.info("STAGE 3: Cropping & Enhancement")
-    logger.info("=" * 70)
+    if 'stage3' in completed_stages:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 3: Cropping & Enhancement (SKIPPED - already complete)")
+        logger.info("=" * 70)
+    else:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 3: Cropping & Enhancement")
+        logger.info("=" * 70)
 
-    try:
-        results['stage3_enhance'] = run_enhancement(
-            input_dir=config.stage2_scored_dir,
-            output_dir=config.stage3_enhanced_dir,
-            config=config,
-        )
-    except Exception as e:
-        logger.error(f"Stage 3 failed: {e}")
-        results['success'] = False
-        return results
+        try:
+            results['stage3_enhance'] = run_enhancement(
+                input_dir=config.stage2_scored_dir,
+                output_dir=config.stage3_enhanced_dir,
+                config=config,
+            )
+            run_state['stages_completed'].append('stage3')
+            save_run_state(config.OUTPUT_DIR, run_state)
+        except Exception as e:
+            logger.error(f"Stage 3 failed: {e}")
+            results['success'] = False
+            return results
 
     # =========================================================================
     # STAGE 4: Post-Enhancement Scoring
     # =========================================================================
-    logger.info("")
-    logger.info("=" * 70)
-    logger.info("STAGE 4: Post-Enhancement Scoring")
-    logger.info("=" * 70)
+    if 'stage4' in completed_stages:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 4: Post-Enhancement Scoring (SKIPPED - already complete)")
+        logger.info("=" * 70)
+    else:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 4: Post-Enhancement Scoring")
+        logger.info("=" * 70)
 
-    try:
-        results['stage4_rescoring'] = run_scoring(
-            input_dir=config.stage3_enhanced_dir,
-            output_dir=config.stage4_rescored_dir,
-            config=config,
-            stage_name="Stage 4",
-            filter_images=False,  # Don't filter, just score for comparison
-        )
-    except Exception as e:
-        logger.error(f"Stage 4 failed: {e}")
-        # Non-critical, continue
+        try:
+            results['stage4_rescoring'] = run_scoring(
+                input_dir=config.stage3_enhanced_dir,
+                output_dir=config.stage4_rescored_dir,
+                config=config,
+                stage_name="Stage 4",
+                filter_images=False,  # Don't filter, just score for comparison
+            )
+            run_state['stages_completed'].append('stage4')
+            save_run_state(config.OUTPUT_DIR, run_state)
+        except Exception as e:
+            logger.error(f"Stage 4 failed: {e}")
+            # Non-critical, continue
 
     # =========================================================================
-    # Copy to final directory
+    # Copy to final directory (atomic writes)
     # =========================================================================
-    logger.info("")
-    logger.info("Copying enhanced images to final directory...")
+    if 'copy_final' not in completed_stages:
+        logger.info("")
+        logger.info("Copying enhanced images to final directory...")
 
-    for f in config.stage3_enhanced_dir.iterdir():
-        if f.suffix.lower() in config.SUPPORTED_EXTENSIONS:
-            shutil.copy2(f, config.final_dir / f.name)
+        copied = 0
+        for f in config.stage3_enhanced_dir.iterdir():
+            if f.suffix.lower() in config.SUPPORTED_EXTENSIONS:
+                dst = config.final_dir / f.name
+                if atomic_write_image(f, dst):
+                    copied += 1
+        logger.info(f"Copied {copied} images to final directory")
+        run_state['stages_completed'].append('copy_final')
+        save_run_state(config.OUTPUT_DIR, run_state)
 
     # =========================================================================
     # STAGE 5: Detailed Captioning
     # =========================================================================
-    logger.info("")
-    logger.info("=" * 70)
-    logger.info("STAGE 5: Detailed Uncensored Captioning")
-    logger.info("=" * 70)
+    if 'stage5' in completed_stages:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 5: Detailed Captioning (SKIPPED - already complete)")
+        logger.info("=" * 70)
+    else:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("STAGE 5: Detailed Uncensored Captioning")
+        logger.info("=" * 70)
 
-    try:
-        results['stage5_caption'] = run_captioning(
-            input_dir=config.final_dir,
-            config=config,
+        try:
+            results['stage5_caption'] = run_captioning(
+                input_dir=config.final_dir,
+                config=config,
+            )
+            run_state['stages_completed'].append('stage5')
+            save_run_state(config.OUTPUT_DIR, run_state)
+        except Exception as e:
+            logger.error(f"Stage 5 failed: {e}")
+            results['success'] = False
+            return results
+
+    # =========================================================================
+    # TRAINING PACKAGING
+    # =========================================================================
+    if 'packaging' not in completed_stages:
+        logger.info("")
+        logger.info("=" * 70)
+        logger.info("Training Packaging")
+        logger.info("=" * 70)
+
+        # Generate dataset.toml for Kohya/FLUX training
+        generate_dataset_toml(
+            output_dir=config.OUTPUT_DIR,
+            image_dir=config.final_dir,
+            trigger_word=config.TRIGGER_WORD,
+            resolution=512,
         )
-    except Exception as e:
-        logger.error(f"Stage 5 failed: {e}")
-        results['success'] = False
-        return results
+
+        # Split into train/val if enough images
+        train_dir = config.OUTPUT_DIR / "train"
+        val_dir = config.OUTPUT_DIR / "val"
+        split_stats = split_train_val(
+            source_dir=config.final_dir,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            val_ratio=0.1,
+            min_images_for_split=20,
+            extensions=config.SUPPORTED_EXTENSIONS,
+            seed=config.RANDOM_SEED,
+        )
+        results['split_stats'] = split_stats
+
+        run_state['stages_completed'].append('packaging')
+        save_run_state(config.OUTPUT_DIR, run_state)
 
     # =========================================================================
     # SUMMARY
@@ -185,10 +319,16 @@ def run_pipeline(config) -> dict:
     elapsed = time.time() - start_time
     results['total_time'] = elapsed
 
+    # Mark run as complete
+    run_state['completed_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+    run_state['success'] = True
+    save_run_state(config.OUTPUT_DIR, run_state)
+
     logger.info("")
     logger.info("=" * 70)
     logger.info("PIPELINE COMPLETE")
     logger.info("=" * 70)
+    logger.info(f"Run ID: {config.RUN_ID}")
     logger.info(f"Total time: {str(timedelta(seconds=int(elapsed)))}")
     logger.info("")
     logger.info("Statistics:")
@@ -199,6 +339,7 @@ def run_pipeline(config) -> dict:
     logger.info(f"  Captions:          {results['stage5_caption'].get('successful_captions', 0)}")
     logger.info("")
     logger.info(f"Final dataset: {config.final_dir}")
+    logger.info(f"Training config: {config.OUTPUT_DIR / 'dataset.toml'}")
     logger.info(f"  Images + captions ready for LoRA training")
 
     return results
@@ -241,6 +382,10 @@ Examples:
                         help='Skip enhancement')
     parser.add_argument('--skip-caption', action='store_true',
                         help='Skip captioning')
+    parser.add_argument('--resume', '-r', action='store_true',
+                        help='Resume from previous incomplete run')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='Random seed for reproducibility (default: from config)')
 
     return parser.parse_args()
 
@@ -262,14 +407,17 @@ def main():
     if args.caption_model:
         config.CAPTION_MODEL = args.caption_model
 
-    # Validate input
-    if not config.INPUT_DIR.exists():
+    if args.seed is not None:
+        config.RANDOM_SEED = args.seed
+
+    # Validate input (skip if resuming - input may have been processed already)
+    if not args.resume and not config.INPUT_DIR.exists():
         logger.error(f"Input directory does not exist: {config.INPUT_DIR}")
         sys.exit(1)
 
     # Run pipeline
     try:
-        results = run_pipeline(config)
+        results = run_pipeline(config, resume=args.resume)
 
         if results['success']:
             logger.info("")

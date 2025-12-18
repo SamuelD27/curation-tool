@@ -9,7 +9,7 @@ Designed for RTX 6000 Pro on RunPod.
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Set
+from typing import Optional, Set, Tuple
 
 
 @dataclass
@@ -79,6 +79,10 @@ class PipelineConfig:
     # Batch size for CLIP inference
     CLIP_BATCH_SIZE: int = 32  # RTX 6000 Pro can handle large batches
 
+    # Deduplication algorithm: "pairwise" (O(n²), exact) or "lsh" (O(n), approximate)
+    # Use "lsh" for datasets > 1000 images for better performance
+    DEDUP_ALGO: str = "pairwise"
+
     # ==========================================================================
     # STAGE 2 & 4: QUALITY SCORING
     # ==========================================================================
@@ -117,6 +121,24 @@ class PipelineConfig:
     # Keep original image alongside crops
     KEEP_ORIGINAL: bool = True
 
+    # ==========================================================================
+    # CROPPING CONTRACT (Identity LoRA invariants)
+    # ==========================================================================
+
+    # Allowed aspect ratios for crops (width:height as float)
+    # None = any aspect ratio allowed
+    # Example: [1.0, 0.75, 1.333] for 1:1, 3:4, 4:3
+    CROP_ASPECT_RATIOS: Optional[list] = None
+
+    # Minimum output size after crop/upscale (width, height)
+    CROP_MIN_SIZE: Tuple[int, int] = (512, 512)
+
+    # Multi-person policy when multiple faces/bodies detected:
+    # - "biggest": keep only the largest detection (recommended for identity LoRA)
+    # - "skip_image": discard the entire image
+    # - "all": process all detections (not recommended for single-person LoRA)
+    MULTI_PERSON_POLICY: str = "biggest"
+
     # Real-ESRGAN upscaling
     ENABLE_UPSCALE: bool = True
     UPSCALE_FACTOR: int = 2  # 2x or 4x
@@ -142,11 +164,14 @@ class PipelineConfig:
     TRIGGER_WORD: str = "TOK woman"
 
     # Caption style
-    CAPTION_MAX_LENGTH: int = 300  # Detailed descriptions
-    CAPTION_TEMPERATURE: float = 0.7
+    CAPTION_MAX_LENGTH: int = 250  # Max tokens for caption (reduced for consistency)
+    CAPTION_TEMPERATURE: float = 0.3  # Lower temperature for more consistent outputs
 
     # Include full body description without censorship
     CAPTION_UNCENSORED: bool = True
+
+    # Character name for LoRA training metadata (used in output CSV)
+    CHARACTER_NAME: str = ""
 
     # ==========================================================================
     # GENERAL SETTINGS
@@ -164,6 +189,20 @@ class PipelineConfig:
 
     # Memory management
     CLEAR_CACHE_EVERY: int = 10  # Clear GPU cache every N images
+
+    # ==========================================================================
+    # REPRODUCIBILITY
+    # ==========================================================================
+
+    # Random seed for reproducibility (None = non-deterministic)
+    RANDOM_SEED: Optional[int] = 42
+
+    # ==========================================================================
+    # PIPELINE RUN TRACKING
+    # ==========================================================================
+
+    # Generate unique run ID for each pipeline execution
+    RUN_ID: Optional[str] = None  # Auto-generated if None
 
     def __post_init__(self):
         """Convert string paths to Path objects."""

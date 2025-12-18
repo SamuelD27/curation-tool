@@ -13,6 +13,7 @@ Features:
 - Multiple model fallbacks
 """
 
+import csv
 import gc
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -21,6 +22,8 @@ import re
 
 import torch
 from PIL import Image
+
+from pipeline_utils import atomic_write_text
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -112,14 +115,16 @@ class Qwen2VLCaptioner:
         model_name: str = "Qwen/Qwen2.5-VL-72B-Instruct",
         fallback_model: str = "Qwen/Qwen2.5-VL-32B-Instruct",
         device: str = None,
-        max_length: int = 300,
-        temperature: float = 0.7,
+        max_length: int = 250,
+        temperature: float = 0.3,
+        seed: Optional[int] = None,
     ):
         self.model_name = model_name
         self.fallback_model = fallback_model
         self.device = device if device else get_pytorch_device()
         self.max_length = max_length
         self.temperature = temperature
+        self.seed = seed
         self.model = None
         self.processor = None
 
@@ -185,13 +190,19 @@ class Qwen2VLCaptioner:
             )
             inputs = {k: v.to(self.model.device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
 
+            # Set seed for reproducibility if provided
+            if self.seed is not None:
+                torch.manual_seed(self.seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(self.seed)
+
             with torch.no_grad():
                 output_ids = self.model.generate(
                     **inputs,
                     max_new_tokens=self.max_length,
-                    do_sample=True,
-                    temperature=self.temperature,
-                    top_p=0.9,
+                    do_sample=True if self.temperature > 0 else False,
+                    temperature=self.temperature if self.temperature > 0 else None,
+                    top_p=0.9 if self.temperature > 0 else None,
                 )
 
             generated = output_ids[:, inputs['input_ids'].shape[1]:]
@@ -355,6 +366,7 @@ class CaptioningPipeline:
             return self.captioner
 
         model = self.config.CAPTION_MODEL.lower()
+        seed = getattr(self.config, 'RANDOM_SEED', None)
 
         if "qwen" in model:
             self.captioner = Qwen2VLCaptioner(
@@ -362,6 +374,7 @@ class CaptioningPipeline:
                 fallback_model=self.config.CAPTION_MODEL_FALLBACK,
                 max_length=self.config.CAPTION_MAX_LENGTH,
                 temperature=self.config.CAPTION_TEMPERATURE,
+                seed=seed,
             )
         elif "cogvlm" in model:
             self.captioner = CogVLM2Captioner(
@@ -376,6 +389,7 @@ class CaptioningPipeline:
             self.captioner = Qwen2VLCaptioner(
                 max_length=self.config.CAPTION_MAX_LENGTH,
                 temperature=self.config.CAPTION_TEMPERATURE,
+                seed=seed,
             )
 
         return self.captioner
@@ -402,6 +416,10 @@ class CaptioningPipeline:
         logger.info(f"Captioning {len(image_paths)} images...")
 
         captions = {}
+        character_name = getattr(self.config, 'CHARACTER_NAME', '')
+
+        # Prepare CSV metadata
+        csv_rows = []
 
         for i, path in enumerate(image_paths, 1):
             logger.info(f"[{i}/{len(image_paths)}] {path.name}")
@@ -409,13 +427,33 @@ class CaptioningPipeline:
             caption = self.caption_image(path)
             captions[path] = caption
 
-            # Save caption to .txt file
+            # Save caption to .txt file (atomic write)
             caption_path = path.with_suffix('.txt')
-            caption_path.write_text(caption)
+            atomic_write_text(caption, caption_path)
+
+            # Add to CSV metadata
+            csv_rows.append({
+                'filename': path.name,
+                'caption': caption,
+                'trigger_word': self.trigger,
+                'character_name': character_name,
+                'caption_length': len(caption.split()),
+            })
 
             # Periodic cleanup
             if i % self.config.CLEAR_CACHE_EVERY == 0:
                 clear_gpu()
+
+        # Write metadata CSV
+        csv_path = input_dir / 'captions_metadata.csv'
+        try:
+            with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=['filename', 'caption', 'trigger_word', 'character_name', 'caption_length'])
+                writer.writeheader()
+                writer.writerows(csv_rows)
+            logger.info(f"Saved caption metadata to {csv_path}")
+        except Exception as e:
+            logger.warning(f"Failed to write CSV metadata: {e}")
 
         return captions
 

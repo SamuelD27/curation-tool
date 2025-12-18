@@ -14,9 +14,15 @@ set -euo pipefail
 
 # Configuration
 DOCKERHUB_USER="${DOCKERHUB_USER:-samsam27}"
-DOCKERHUB_TOKEN="${DOCKERHUB_TOKEN:-dckr_pat_XPi3TvIcuTC-EG4ZPdbwwbZSpNo}"
 IMAGE_NAME="${IMAGE_NAME:-nemo-pipeline}"
 TAG="${TAG:-latest}"
+
+# Docker Hub credentials - MUST be set via environment variable
+if [[ -z "${DOCKERHUB_TOKEN:-}" ]]; then
+    echo -e "\033[0;31m[ERROR]\033[0m DOCKERHUB_TOKEN environment variable is required"
+    echo -e "\033[0;31m[ERROR]\033[0m Set it with: export DOCKERHUB_TOKEN=your_token"
+    exit 1
+fi
 
 echo "=============================================="
 echo "NeMo Pipeline - Bazel Build on RunPod"
