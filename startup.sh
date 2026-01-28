@@ -3,10 +3,11 @@
 # NeMo Pipeline - RunPod Startup Script
 # =============================================================================
 # This script runs when the pod starts. It:
-# 1. Validates GPU availability
-# 2. Checks network connectivity
-# 3. Downloads models (with graceful fallback if network issues)
-# 4. Runs the pipeline (if CMD is provided)
+# 1. Configures SSH access
+# 2. Validates GPU availability
+# 3. Checks network connectivity
+# 4. Downloads models (with graceful fallback if network issues)
+# 5. Keeps container running for SSH access
 #
 # Models are cached in /workspace/models so they persist across pod restarts
 # =============================================================================
@@ -19,6 +20,44 @@ echo "NeMo Pipeline - Startup Script"
 echo "=============================================="
 echo "Started at: $(date)"
 echo "=============================================="
+
+# =============================================================================
+# SSH SETUP (CRITICAL FOR RUNPOD)
+# =============================================================================
+echo ""
+echo "[0/7] Setting up SSH access..."
+
+# Create SSH directory
+mkdir -p /root/.ssh /var/run/sshd
+chmod 700 /root/.ssh
+
+# Add public key from environment variable
+if [ -n "$PUBLIC_KEY" ]; then
+    echo "$PUBLIC_KEY" > /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    echo "  ✓ SSH key configured from PUBLIC_KEY env var"
+elif [ -n "$SSH_PUBLIC_KEY" ]; then
+    echo "$SSH_PUBLIC_KEY" > /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    echo "  ✓ SSH key configured from SSH_PUBLIC_KEY env var"
+else
+    echo "  ⚠ WARNING: No PUBLIC_KEY or SSH_PUBLIC_KEY provided!"
+    echo "  SSH access will not work without a public key."
+fi
+
+# Generate host keys if they don't exist
+if [ ! -f /etc/ssh/ssh_host_rsa_key ]; then
+    ssh-keygen -A
+    echo "  ✓ SSH host keys generated"
+fi
+
+# Start SSH daemon
+/usr/sbin/sshd
+if [ $? -eq 0 ]; then
+    echo "  ✓ SSH daemon started on port 22"
+else
+    echo "  ✗ Failed to start SSH daemon"
+fi
 
 # Create directories
 mkdir -p /workspace/models/huggingface
@@ -233,14 +272,26 @@ nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>
     awk '{printf "  Used: %.1f GB / Total: %.1f GB\n", $1/1024, $2/1024}' || echo "  (nvidia-smi not available)"
 echo ""
 
-# Execute the command passed to docker (default: python run_pipeline.py)
-if [ $# -gt 0 ]; then
-    echo "Executing: $@"
-    echo ""
-    exec "$@"
-else
-    echo "No command specified. Container ready for interactive use."
-    echo "Run: python /app/run_pipeline.py --input /workspace/input --output /workspace/output"
-    # Keep container running
-    tail -f /dev/null
-fi
+# =============================================================================
+# READY FOR ACCESS
+# =============================================================================
+echo ""
+echo "=============================================="
+echo "Container Ready!"
+echo "=============================================="
+echo ""
+echo "SSH Access:"
+echo "  ssh root@<pod_ip> -p <port>"
+echo ""
+echo "Pipeline Usage:"
+echo "  cd /app"
+echo "  python run_pipeline.py --input /workspace/input --output /workspace/output"
+echo ""
+echo "VLM Judge (optional):"
+echo "  python run_pipeline.py --enable-vlm-judge --input /workspace/input --output /workspace/output"
+echo ""
+echo "=============================================="
+
+# Keep container running for SSH access
+# This is required for RunPod - container must not exit
+tail -f /dev/null

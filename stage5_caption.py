@@ -132,13 +132,13 @@ class Qwen2VLCaptioner:
         if self.model is not None:
             return
 
-        from transformers import AutoProcessor, Qwen2VLForConditionalGeneration
+        from transformers import AutoProcessor, AutoModelForVision2Seq
 
         # Try primary model first
         try:
             logger.info(f"Loading {self.model_name}...")
             self.processor = AutoProcessor.from_pretrained(self.model_name, trust_remote_code=True)
-            self.model = Qwen2VLForConditionalGeneration.from_pretrained(
+            self.model = AutoModelForVision2Seq.from_pretrained(
                 self.model_name,
                 torch_dtype=torch.bfloat16,
                 device_map="auto",
@@ -151,7 +151,7 @@ class Qwen2VLCaptioner:
             logger.info(f"Falling back to {self.fallback_model}...")
 
             self.processor = AutoProcessor.from_pretrained(self.fallback_model, trust_remote_code=True)
-            self.model = Qwen2VLForConditionalGeneration.from_pretrained(
+            self.model = AutoModelForVision2Seq.from_pretrained(
                 self.fallback_model,
                 torch_dtype=torch.bfloat16,
                 device_map="auto",

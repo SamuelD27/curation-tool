@@ -14,6 +14,7 @@ All variants are saved to output directory.
 """
 
 import gc
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import logging
@@ -24,6 +25,14 @@ import torch
 from PIL import Image
 
 from pipeline_utils import atomic_cv2_imwrite
+from pipeline_logging import (
+    get_pipeline_logger,
+    log_external_call,
+    log_decision,
+    log_batch_progress,
+    log_image_processing,
+    log_gpu_status,
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -159,37 +168,64 @@ class Upscaler:
         if self.model is not None:
             return
 
-        # Patch for torchvision compatibility
         try:
-            import torchvision.transforms.functional_tensor
-        except ModuleNotFoundError:
-            import torchvision.transforms.functional as F
-            import types
-            import sys
-            functional_tensor = types.ModuleType('torchvision.transforms.functional_tensor')
-            functional_tensor.rgb_to_grayscale = F.rgb_to_grayscale
-            sys.modules['torchvision.transforms.functional_tensor'] = functional_tensor
+            # Patch for torchvision compatibility
+            try:
+                import torchvision.transforms.functional_tensor
+            except ModuleNotFoundError:
+                import torchvision.transforms.functional as F
+                import types
+                import sys
+                functional_tensor = types.ModuleType('torchvision.transforms.functional_tensor')
+                functional_tensor.rgb_to_grayscale = F.rgb_to_grayscale
+                sys.modules['torchvision.transforms.functional_tensor'] = functional_tensor
 
-        from realesrgan import RealESRGANer
-        from basicsr.archs.rrdbnet_arch import RRDBNet
+            from realesrgan import RealESRGANer
+            from basicsr.archs.rrdbnet_arch import RRDBNet
+            import os
 
-        model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
+            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
 
-        self.model = RealESRGANer(
-            scale=4,
-            model_path=None,  # Auto-download
-            model=model,
-            tile=self.tile_size,
-            tile_pad=10,
-            pre_pad=0,
-            half=True if 'cuda' in self.device else False,
-            device=self.device,
-        )
-        logger.info("Real-ESRGAN loaded")
+            # Search for RealESRGAN model in multiple locations
+            model_paths = [
+                'RealESRGAN_x4plus.pth',
+                '/workspace/models/realesrgan/RealESRGAN_x4plus.pth',
+                '/app/models/realesrgan/RealESRGAN_x4plus.pth',
+                os.path.expanduser('~/.cache/realesrgan/RealESRGAN_x4plus.pth'),
+            ]
+
+            model_path = None
+            for p in model_paths:
+                if os.path.exists(p):
+                    model_path = p
+                    break
+
+            if model_path is None:
+                logger.warning("RealESRGAN model not found, upscaling will be disabled")
+                self.model = None
+                return
+
+            self.model = RealESRGANer(
+                scale=4,
+                model_path=model_path,
+                model=model,
+                tile=self.tile_size,
+                tile_pad=10,
+                pre_pad=0,
+                half=True if 'cuda' in self.device else False,
+                device=self.device,
+            )
+            logger.info(f"Real-ESRGAN loaded from {model_path}")
+        except Exception as e:
+            logger.warning(f"Real-ESRGAN loading failed: {e}, upscaling disabled")
+            self.model = None
 
     def upscale(self, image: np.ndarray) -> np.ndarray:
         """Upscale image (BGR format)."""
         self.load()
+
+        if self.model is None:
+            return image
 
         try:
             output, _ = self.model.enhance(image, outscale=self.scale)
@@ -217,17 +253,41 @@ class FaceRestorer:
 
         try:
             from gfpgan import GFPGANer
+            import os
+
+            # Search for GFPGAN model in multiple locations
+            model_paths = [
+                'GFPGANv1.4.pth',
+                '/workspace/models/gfpgan/GFPGANv1.4.pth',
+                '/app/models/gfpgan/GFPGANv1.4.pth',
+                os.path.expanduser('~/.cache/gfpgan/GFPGANv1.4.pth'),
+            ]
+
+            model_path = None
+            for p in model_paths:
+                if os.path.exists(p):
+                    model_path = p
+                    break
+
+            if model_path is None:
+                logger.warning(f"GFPGAN model not found in: {model_paths}")
+                logger.warning("Face restoration will be disabled")
+                self.model = None
+                return
 
             self.model = GFPGANer(
-                model_path='GFPGANv1.4.pth',
+                model_path=model_path,
                 upscale=1,
                 arch='clean',
                 channel_multiplier=2,
                 device=self.device,
             )
-            logger.info("GFPGAN loaded")
+            logger.info(f"GFPGAN loaded from {model_path}")
         except ImportError:
             logger.warning("GFPGAN not installed, face restoration disabled")
+            self.model = None
+        except Exception as e:
+            logger.warning(f"GFPGAN loading failed: {e}, face restoration disabled")
             self.model = None
 
     def restore(self, image: np.ndarray) -> np.ndarray:
@@ -618,6 +678,9 @@ def run_enhancement(
 
     Returns statistics dictionary.
     """
+    pipeline_logger = get_pipeline_logger()
+    start_time = time.time()
+
     logger.info("=" * 60)
     logger.info("STAGE 3: Cropping & Enhancement")
     logger.info("=" * 60)
@@ -626,7 +689,26 @@ def run_enhancement(
         from pipeline_config import get_config
         config = get_config()
 
-    pipeline = EnhancementPipeline(config)
+    # Log configuration
+    pipeline_logger.debug("Stage 3 configuration", extra={'extra_data': {
+        'action': 'enhance_config',
+        'input_dir': str(input_dir),
+        'output_dir': str(output_dir),
+        'enable_face_crop': config.ENABLE_FACE_CROP,
+        'enable_body_crop': config.ENABLE_BODY_CROP,
+        'enable_upper_body_crop': config.ENABLE_UPPER_BODY_CROP,
+        'enable_upscale': config.ENABLE_UPSCALE,
+        'enable_face_restoration': config.ENABLE_FACE_RESTORATION,
+        'multi_person_policy': config.MULTI_PERSON_POLICY,
+        'upscale_factor': config.UPSCALE_FACTOR,
+    }})
+
+    with log_external_call("model_load", "EnhancementPipeline", pipeline_logger) as call:
+        pipeline = EnhancementPipeline(config)
+        call.set_result(device=pipeline.device)
+
+    log_gpu_status(pipeline_logger)
+
     results = pipeline.process_directory(input_dir, output_dir)
     pipeline.cleanup()
 
@@ -634,6 +716,30 @@ def run_enhancement(
     total_outputs = sum(len(r["outputs"]) for r in results)
     total_faces = sum(r["faces_detected"] for r in results)
     total_bodies = sum(r["bodies_detected"] for r in results)
+
+    # Count output types
+    output_types = {"face": 0, "body": 0, "upper": 0, "original": 0}
+    for r in results:
+        for out_path in r["outputs"]:
+            if "_face_" in out_path:
+                output_types["face"] += 1
+            elif "_body_" in out_path:
+                output_types["body"] += 1
+            elif "_upper_" in out_path:
+                output_types["upper"] += 1
+            elif "_original" in out_path:
+                output_types["original"] += 1
+
+    elapsed = time.time() - start_time
+    pipeline_logger.debug("Stage 3 complete", extra={'extra_data': {
+        'action': 'enhance_complete',
+        'input_images': len(results),
+        'output_images': total_outputs,
+        'faces_detected': total_faces,
+        'bodies_detected': total_bodies,
+        'output_types': output_types,
+        'elapsed_seconds': round(elapsed, 2),
+    }})
 
     stats = {
         "input_images": len(results),

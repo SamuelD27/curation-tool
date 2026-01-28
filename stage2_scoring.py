@@ -13,6 +13,7 @@ Used both before enhancement (Stage 2) and after (Stage 4) to track quality delt
 
 import csv
 import shutil
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 import logging
@@ -21,6 +22,14 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
+
+from pipeline_logging import (
+    get_pipeline_logger,
+    log_external_call,
+    log_decision,
+    log_batch_progress,
+    log_image_processing,
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -81,18 +90,32 @@ class QualityScorer:
             # Try NeMo Curator first
             from nemo_curator.models.aesthetics import AestheticScorer
             from nemo_curator.models.clip import CLIPImageEmbeddings
+            import inspect
 
             logger.info("Loading NeMo aesthetic scorer...")
-            self.clip_embedder = CLIPImageEmbeddings()
+
+            # Handle API change: CLIPImageEmbeddings may require model_dir in newer versions
+            sig = inspect.signature(CLIPImageEmbeddings.__init__)
+            if 'model_dir' in sig.parameters:
+                # Newer API requires model_dir
+                import os
+                model_dir = os.environ.get('NEMO_CLIP_MODEL_DIR', '/workspace/models/clip')
+                if not os.path.exists(model_dir):
+                    raise ValueError(f"CLIP model directory not found: {model_dir}")
+                self.clip_embedder = CLIPImageEmbeddings(model_dir=model_dir)
+            else:
+                # Older API
+                self.clip_embedder = CLIPImageEmbeddings()
+
             self.clip_embedder.setup()
             self.aesthetic_model = AestheticScorer()
             self.aesthetic_model.setup()
             self.use_nemo = True
             logger.info("NeMo aesthetic scorer loaded")
 
-        except ImportError:
+        except (ImportError, TypeError, ValueError, Exception) as e:
             # Fallback to open_clip + simple aesthetic predictor
-            logger.info("NeMo not available, using open_clip aesthetic scoring...")
+            logger.info(f"NeMo aesthetic scorer failed ({type(e).__name__}: {e}), using open_clip fallback...")
             import open_clip
 
             self.clip_model, _, self.clip_preprocess = open_clip.create_model_and_transforms(
@@ -293,6 +316,9 @@ def run_scoring(
     Returns:
         Statistics dictionary
     """
+    pipeline_logger = get_pipeline_logger()
+    start_time = time.time()
+
     logger.info("=" * 60)
     logger.info(f"{stage_name}: Quality Scoring")
     logger.info("=" * 60)
@@ -301,13 +327,28 @@ def run_scoring(
         from pipeline_config import get_config
         config = get_config()
 
-    scorer = QualityScorer(
-        min_aesthetic=config.MIN_AESTHETIC_SCORE,
-        min_blur=config.MIN_BLUR_SCORE,
-        min_brightness=config.MIN_BRIGHTNESS,
-        max_brightness=config.MAX_BRIGHTNESS,
-        device=config.DEVICE,
-    )
+    # Log configuration
+    pipeline_logger.debug(f"{stage_name} configuration", extra={'extra_data': {
+        'action': 'scoring_config',
+        'stage_name': stage_name,
+        'input_dir': str(input_dir),
+        'output_dir': str(output_dir),
+        'filter_images': filter_images,
+        'min_aesthetic': config.MIN_AESTHETIC_SCORE,
+        'min_blur': config.MIN_BLUR_SCORE,
+        'min_brightness': config.MIN_BRIGHTNESS,
+        'max_brightness': config.MAX_BRIGHTNESS,
+    }})
+
+    with log_external_call("model_load", "QualityScorer", pipeline_logger) as call:
+        scorer = QualityScorer(
+            min_aesthetic=config.MIN_AESTHETIC_SCORE,
+            min_blur=config.MIN_BLUR_SCORE,
+            min_brightness=config.MIN_BRIGHTNESS,
+            max_brightness=config.MAX_BRIGHTNESS,
+            device=config.DEVICE,
+        )
+        call.set_result(device=str(scorer.device))
 
     results = scorer.score_directory(
         input_dir=input_dir,
@@ -318,7 +359,7 @@ def run_scoring(
 
     # Save scores to CSV
     csv_path = output_dir / "scores.csv"
-    with open(csv_path, "w", newline="") as f:
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=[
             "filename", "aesthetic_score", "blur_score", "brightness",
             "passes_threshold", "rejection_reason"
@@ -337,10 +378,31 @@ def run_scoring(
     scorer.cleanup()
 
     passed = sum(1 for r in results if r["passes_threshold"])
+    failed = len(results) - passed
+
+    # Log rejection reasons breakdown
+    rejection_reasons = {}
+    for r in results:
+        if not r["passes_threshold"] and r["rejection_reason"]:
+            reason_key = r["rejection_reason"].split(" ")[0]  # First word
+            rejection_reasons[reason_key] = rejection_reasons.get(reason_key, 0) + 1
+
+    elapsed = time.time() - start_time
+    pipeline_logger.debug(f"{stage_name} complete", extra={'extra_data': {
+        'action': 'scoring_complete',
+        'stage_name': stage_name,
+        'total': len(results),
+        'passed': passed,
+        'failed': failed,
+        'rejection_breakdown': rejection_reasons,
+        'csv_path': str(csv_path),
+        'elapsed_seconds': round(elapsed, 2),
+    }})
+
     stats = {
         "total": len(results),
         "passed": passed,
-        "failed": len(results) - passed,
+        "failed": failed,
         "scores": results,
         "csv_path": str(csv_path),
     }

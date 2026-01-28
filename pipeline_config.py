@@ -150,6 +150,43 @@ class PipelineConfig:
     FACE_RESTORATION_STRENGTH: float = 0.5
 
     # ==========================================================================
+    # VLM JUDGE (Semantic Quality Scoring)
+    # ==========================================================================
+
+    # Enable VLM Judge stage (runs after enhancement, before captioning)
+    VLM_JUDGE_ENABLED: bool = False  # Default off, enable with --enable-vlm-judge
+
+    # Model ID (exact HuggingFace model identifier)
+    # Default: 7B for speed, upgrade to 32B for quality
+    VLM_JUDGE_MODEL: str = "Qwen/Qwen2.5-VL-7B-Instruct"
+
+    # Inference settings
+    VLM_JUDGE_BATCH_SIZE: int = 1  # VLM typically batch_size=1
+    VLM_JUDGE_MAX_TOKENS: int = 320  # Max tokens for JSON response
+    VLM_JUDGE_TEMPERATURE: float = 0.0  # 0 for deterministic, 0.1 for slight variation
+
+    # Device selection: "auto" (default), "cuda", "cpu"
+    VLM_JUDGE_DEVICE: str = "auto"
+
+    # Cache directory for idempotent results
+    # None = use output_dir/vlm_cache
+    VLM_JUDGE_CACHE_DIR: Optional[Path] = None
+
+    # Minimum overall score to keep (0-100)
+    VLM_JUDGE_MIN_SCORE: float = 50.0
+
+    # Score weights for overall calculation
+    VLM_WEIGHT_FACE: float = 0.30
+    VLM_WEIGHT_TECHNICAL: float = 0.25
+    VLM_WEIGHT_AESTHETIC: float = 0.20
+    VLM_WEIGHT_LORA: float = 0.25
+
+    @property
+    def vlm_judge_dir(self) -> Path:
+        """VLM Judge output directory"""
+        return self.OUTPUT_DIR / "vlm_judge"
+
+    # ==========================================================================
     # STAGE 5: CAPTIONING
     # ==========================================================================
 
@@ -221,6 +258,7 @@ class PipelineConfig:
             self.stage2_scored_dir,
             self.stage3_enhanced_dir,
             self.stage4_rescored_dir,
+            self.vlm_judge_dir,
             self.final_dir,
             self.MODEL_CACHE,
         ]:

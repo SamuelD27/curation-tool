@@ -13,6 +13,7 @@ Keeps the highest quality image from each duplicate cluster.
 from pathlib import Path
 from typing import List, Dict, Tuple
 import logging
+import time
 
 import numpy as np
 import torch
@@ -20,6 +21,14 @@ from PIL import Image
 import imagehash
 
 from pipeline_utils import atomic_write_image
+from pipeline_logging import (
+    get_pipeline_logger,
+    log_external_call,
+    log_decision,
+    log_batch_progress,
+    log_gpu_status,
+    StepLogger,
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -489,6 +498,9 @@ def run_dedup(
     Returns:
         Statistics dictionary
     """
+    pipeline_logger = get_pipeline_logger()
+    start_time = time.time()
+
     logger.info("=" * 60)
     logger.info("STAGE 1: Duplicate Removal")
     logger.info("=" * 60)
@@ -497,20 +509,44 @@ def run_dedup(
         from pipeline_config import get_config
         config = get_config()
 
-    remover = DuplicateRemover(
-        phash_threshold=config.PHASH_THRESHOLD,
-        clip_threshold=config.CLIP_SIMILARITY_THRESHOLD,
-        clip_model=config.CLIP_MODEL,
-        batch_size=config.CLIP_BATCH_SIZE,
-        device=config.DEVICE,
-        dedup_algo=getattr(config, 'DEDUP_ALGO', 'pairwise'),
-    )
+    # Log configuration
+    pipeline_logger.debug("Stage 1 configuration", extra={'extra_data': {
+        'action': 'stage1_config',
+        'input_dir': str(input_dir),
+        'output_dir': str(output_dir),
+        'phash_threshold': config.PHASH_THRESHOLD,
+        'clip_threshold': config.CLIP_SIMILARITY_THRESHOLD,
+        'clip_model': config.CLIP_MODEL,
+        'dedup_algo': getattr(config, 'DEDUP_ALGO', 'pairwise'),
+    }})
+
+    with log_external_call("model_load", "DuplicateRemover", pipeline_logger) as call:
+        remover = DuplicateRemover(
+            phash_threshold=config.PHASH_THRESHOLD,
+            clip_threshold=config.CLIP_SIMILARITY_THRESHOLD,
+            clip_model=config.CLIP_MODEL,
+            batch_size=config.CLIP_BATCH_SIZE,
+            device=config.DEVICE,
+            dedup_algo=getattr(config, 'DEDUP_ALGO', 'pairwise'),
+        )
+        call.set_result(device=str(remover.device))
 
     stats = remover.remove_duplicates(
         input_dir=input_dir,
         output_dir=output_dir,
         extensions=config.SUPPORTED_EXTENSIONS,
     )
+
+    elapsed = time.time() - start_time
+    pipeline_logger.debug("Stage 1 complete", extra={'extra_data': {
+        'action': 'stage1_complete',
+        'total': stats['total'],
+        'kept': stats['kept'],
+        'removed': stats['removed'],
+        'phash_duplicates': len(stats.get('phash_duplicates', [])),
+        'clip_duplicates': len(stats.get('clip_duplicates', [])),
+        'elapsed_seconds': round(elapsed, 2),
+    }})
 
     logger.info(f"Stage 1 complete: {stats['kept']}/{stats['total']} images kept")
     return stats
